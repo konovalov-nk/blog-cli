@@ -1,0 +1,25 @@
+[package]
+name = "blog-cli"
+version = "0.1.0"
+edition = "2021"
+description = "CLI for a folder-per-post markdown blog (new / validate / publish)"
+readme = "README.md"
+
+# crates.io package name; binary name stays `blog` (see [[bin]]).
+[[bin]]
+name = "blog"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures = { version = "0.3.32", features = ["std"] }
+lychee-lib = "0.23"
+markdownlint-rs = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+toml = "0.8"
+textwrap = "0.16"

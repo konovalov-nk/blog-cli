@@ -1,0 +1,17 @@
+# markdownlint-rs / mdlint — https://crates.io/crates/markdownlint-rs
+# Install: cargo install markdownlint-rs   (binary: mdlint)
+# Docs: https://github.com/swanysimon/mdlint
+#
+# `blog validate` strips YAML (`---` … `---`) / TOML (`+++` … `+++`) front matter before linting
+# and maps line numbers back, so rules apply to the Markdown body only. The optional `front_matter`
+# key in upstream mdlint is not used by the embedded linter today.
+
+default_enabled = true
+gitignore = true
+
+# Skeleton copied by `blog new`; not final post markdown (same snippet is checked under posts/…/index.md).
+exclude = ["templates"]
+
+[rules.MD013]
+line_length = 72
+code_blocks = false
