@@ -2,7 +2,8 @@
 
 use crate::publish;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct RepublishOpts {
@@ -44,31 +45,11 @@ pub fn run(opts: &RepublishOpts) -> Result<()> {
     }
 
     let changed_files = get_changed_files(opts)?;
-    let changed_files: Vec<PathBuf> = changed_files
-        .into_iter()
-        .filter(|p| p.starts_with("posts/"))
-        .collect();
+    let unique_posts = changed_post_dirs(&changed_files, &posts_dir)?;
 
-    if changed_files.is_empty() {
+    if unique_posts.is_empty() {
         println!("No changed posts found.");
         return Ok(());
-    }
-
-    let changed_posts: Vec<PathBuf> = changed_files
-        .into_iter()
-        .filter_map(|f| {
-            let mut components = f.components();
-            components.next();
-            let post_dir = components.next()?;
-            Some(posts_dir.join(post_dir))
-        })
-        .collect();
-
-    let mut unique_posts: Vec<PathBuf> = Vec::new();
-    for post in changed_posts {
-        if !unique_posts.contains(&post) {
-            unique_posts.push(post);
-        }
     }
 
     if opts.dry_run {
@@ -81,16 +62,68 @@ pub fn run(opts: &RepublishOpts) -> Result<()> {
         return Ok(());
     }
 
+    let mut failed = 0usize;
     for post in &unique_posts {
         if let Some(name) = post.file_name().and_then(|n| n.to_str()) {
             println!("Publishing {}...", name);
             if let Err(e) = publish::run(post) {
+                failed += 1;
                 eprintln!("Failed to publish {}: {}", name, e);
             }
         }
     }
 
+    if failed > 0 {
+        bail!("failed to publish {failed} post(s)");
+    }
+
     Ok(())
+}
+
+fn changed_post_dirs(changed_files: &[PathBuf], posts_dir: &Path) -> Result<Vec<PathBuf>> {
+    if changed_files
+        .iter()
+        .any(|path| path.starts_with("components/"))
+    {
+        return all_post_dirs(posts_dir);
+    }
+
+    let mut posts = Vec::new();
+    for file in changed_files
+        .iter()
+        .filter(|path| path.starts_with("posts/"))
+    {
+        let mut components = file.components();
+        components.next();
+        let Some(post_dir) = components.next() else {
+            continue;
+        };
+        let post = posts_dir.join(post_dir);
+        if !posts.contains(&post) {
+            posts.push(post);
+        }
+    }
+    Ok(posts)
+}
+
+fn all_post_dirs(posts_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut posts = Vec::new();
+    for entry in fs::read_dir(posts_dir).with_context(|| format!("read_dir {}", posts_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("read file type for {}", path.display()))?;
+        if file_type.is_symlink() {
+            bail!("post directory cannot be a symlink: {}", path.display());
+        }
+        if file_type.is_dir() && path.join("index.md").is_file() {
+            posts.push(path);
+        }
+    }
+    posts.sort();
+    Ok(posts)
 }
 
 fn get_changed_files(opts: &RepublishOpts) -> Result<Vec<PathBuf>> {
@@ -113,11 +146,87 @@ fn get_changed_files(opts: &RepublishOpts) -> Result<Vec<PathBuf>> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let files: Vec<PathBuf> = stdout
+    let mut files: Vec<PathBuf> = stdout
         .lines()
         .filter(|l| !l.is_empty())
         .map(PathBuf::from)
         .collect();
 
+    if !opts.staged && opts.since.is_none() {
+        let untracked = Command::new("git")
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .output()
+            .context("failed to list untracked files")?;
+        if !untracked.status.success() {
+            bail!("git ls-files failed");
+        }
+        files.extend(
+            String::from_utf8_lossy(&untracked.stdout)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from),
+        );
+    }
+
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn component_changes_republish_all_posts() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "blog-republish-{}-{nonce}",
+            std::process::id()
+        ));
+        let posts_dir = root.join("posts");
+        fs::create_dir_all(posts_dir.join("a")).expect("post a");
+        fs::create_dir_all(posts_dir.join("b")).expect("post b");
+        fs::write(posts_dir.join("a/index.md"), "a").expect("index a");
+        fs::write(posts_dir.join("b/index.md"), "b").expect("index b");
+
+        let got = changed_post_dirs(
+            &[PathBuf::from("components/toptal-badge.html")],
+            &posts_dir,
+        )
+        .expect("changed posts");
+
+        assert_eq!(got, vec![posts_dir.join("a"), posts_dir.join("b")]);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_post_directories() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "blog-republish-symlink-{}-{nonce}",
+            std::process::id()
+        ));
+        let posts_dir = root.join("posts");
+        let external_post = root.join("external");
+        fs::create_dir_all(&posts_dir).expect("posts");
+        fs::create_dir(&external_post).expect("external post");
+        fs::write(external_post.join("index.md"), "post").expect("index");
+        symlink(&external_post, posts_dir.join("linked")).expect("symlink");
+
+        let error = all_post_dirs(&posts_dir)
+            .expect_err("symlink")
+            .to_string();
+
+        assert!(error.contains("post directory cannot be a symlink"));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
 }

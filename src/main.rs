@@ -1,5 +1,6 @@
 //! Blog CLI: `new`, `format`, `validate`, `publish`, `init`, `config` for prose.sh.
 
+mod components;
 mod config;
 mod delete;
 mod format;

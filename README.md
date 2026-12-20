@@ -58,6 +58,10 @@ blog validate
 blog publish posts/2026-03-22-my-post-slug
 ```
 
+Reusable HTML fragments can be stored under `components/` and included from a
+post with `{{ component "name" }}`. See
+[`docs/flows/components.md`](docs/flows/components.md).
+
 Published crate: **`blog-cli`**; executable: **`blog`**.
 
 ### Make (optional)

@@ -1,5 +1,6 @@
 //! Publish one post folder to prose.sh by flattening filenames and uploading via scp.
 
+use crate::components;
 use crate::config::{self, Config};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_yaml::{Mapping, Value};
@@ -16,6 +17,11 @@ pub fn run(post_dir: &Path) -> Result<()> {
     } else {
         cwd.join(post_dir)
     };
+    let post_metadata = fs::symlink_metadata(&post_dir)
+        .with_context(|| format!("post dir not found: {}", post_dir.display()))?;
+    if post_metadata.file_type().is_symlink() {
+        bail!("post directory cannot be a symlink: {}", post_dir.display());
+    }
     let post_dir = post_dir
         .canonicalize()
         .with_context(|| format!("post dir not found: {}", post_dir.display()))?;
@@ -49,21 +55,7 @@ pub fn run(post_dir: &Path) -> Result<()> {
     }
 
     let files = collect_files(&post_dir)?;
-    let mut upload_map = HashMap::new();
-    for abs_path in &files {
-        let rel = abs_path
-            .strip_prefix(&post_dir)
-            .with_context(|| format!("strip prefix for {}", abs_path.display()))?;
-        let remote_name = flattened_name(&folder_name, rel)?;
-        if let Some(prev) = upload_map.insert(rel.to_path_buf(), remote_name.clone()) {
-            bail!(
-                "name collision after flattening: {} and {} -> {}",
-                prev,
-                rel.display(),
-                remote_name
-            );
-        }
-    }
+    let upload_map = build_upload_map(&post_dir, &folder_name, &files)?;
 
     let original_index =
         fs::read_to_string(&index_md).with_context(|| format!("read {}", index_md.display()))?;
@@ -71,7 +63,10 @@ pub fn run(post_dir: &Path) -> Result<()> {
     let (fm, body) = parse_yaml_frontmatter(normalized_index)
         .with_context(|| format!("invalid frontmatter in {}", index_md.display()))?;
     let normalized_yaml = serialize_yaml_frontmatter(&fm)?;
-    let rewritten_body = rewrite_markdown_links(&body, &upload_map)?;
+    let content_root = components::content_root(&post_dir);
+    let expanded_body = components::expand(&body, &content_root)
+        .with_context(|| format!("expand components in {}", index_md.display()))?;
+    let rewritten_body = rewrite_markdown_links(&expanded_body, &upload_map)?;
     let rewritten_index = compose_markdown(&normalized_yaml, &rewritten_body);
 
     let staging = build_staging_dir(&folder_name)?;
@@ -158,11 +153,17 @@ fn collect_files_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<
     for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("read file type for {}", path.display()))?;
+        if file_type.is_symlink() {
+            bail!("symlinks are not supported in post folders: {}", path.display());
+        }
+        if file_type.is_dir() {
             collect_files_rec(root, &path, out)?;
             continue;
         }
-        if !path.is_file() {
+        if !file_type.is_file() {
             continue;
         }
         let rel = path
@@ -177,6 +178,31 @@ fn collect_files_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<
         out.push(path);
     }
     Ok(())
+}
+
+fn build_upload_map(
+    post_dir: &Path,
+    folder_name: &str,
+    files: &[PathBuf],
+) -> Result<HashMap<PathBuf, String>> {
+    let mut upload_map = HashMap::new();
+    let mut remote_names = HashMap::<String, PathBuf>::new();
+    for abs_path in files {
+        let rel = abs_path
+            .strip_prefix(post_dir)
+            .with_context(|| format!("strip prefix for {}", abs_path.display()))?;
+        let remote_name = flattened_name(folder_name, rel)?;
+        if let Some(previous) = remote_names.insert(remote_name.clone(), rel.to_path_buf()) {
+            bail!(
+                "name collision after flattening: {} and {} -> {}",
+                previous.display(),
+                rel.display(),
+                remote_name
+            );
+        }
+        upload_map.insert(rel.to_path_buf(), remote_name);
+    }
+    Ok(upload_map)
 }
 
 fn flattened_name(folder_name: &str, rel: &Path) -> Result<String> {
@@ -242,7 +268,7 @@ fn parse_yaml_frontmatter(content: &str) -> Result<(Mapping, String)> {
     Ok((mapping, body))
 }
 
-fn sanitize_yaml_frontmatter(yaml_text: &str) -> String {
+pub(crate) fn sanitize_yaml_frontmatter(yaml_text: &str) -> String {
     let mut out = String::new();
     for line in yaml_text.lines() {
         let trimmed = line.trim_start();
@@ -390,6 +416,51 @@ mod tests {
     fn flatten_names() {
         let name = flattened_name("2026-03-23-test", Path::new("img/a.png")).expect("name");
         assert_eq!(name, "2026-03-23-test-img-a.png");
+    }
+
+    #[test]
+    fn detects_flattened_name_collisions() {
+        let root = Path::new("/tmp/post");
+        let files = vec![root.join("a/b.png"), root.join("a-b.png")];
+
+        let error = build_upload_map(root, "post", &files)
+            .expect_err("collision")
+            .to_string();
+
+        assert!(error.contains("name collision after flattening"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_post_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = build_staging_dir("symlink-test").expect("root");
+        fs::write(root.join("index.md"), "post").expect("index");
+        symlink(root.join("index.md"), root.join("linked.md")).expect("symlink");
+
+        let error = collect_files(&root).expect_err("symlink").to_string();
+
+        assert!(error.contains("symlinks are not supported"));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_post_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = build_staging_dir("symlinked-post-test").expect("root");
+        let post = root.join("post");
+        fs::create_dir(&post).expect("post");
+        fs::write(post.join("index.md"), "post").expect("index");
+        let linked_post = root.join("linked-post");
+        symlink(&post, &linked_post).expect("symlink");
+
+        let error = run(&linked_post).expect_err("symlink").to_string();
+
+        assert!(error.contains("post directory cannot be a symlink"));
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
